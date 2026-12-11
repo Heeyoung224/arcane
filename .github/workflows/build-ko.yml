@@ -2,83 +2,180 @@ name: Build Arcane Korean Image
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'custom-i18n/ko.json'
+      - 'custom-i18n/UPSTREAM_TAG'
+      - 'scripts/validate_i18n.py'
       - '.github/workflows/build-ko.yml'
   workflow_dispatch:
     inputs:
       tag:
-        description: '빌드할 Arcane 버전 태그 (비워두면 최신 릴리즈 자동 선택, 예: v3.1.1)'
+        description: '빌드할 Arcane 버전 태그 (비워두면 최신 공식 릴리즈, 예: v3.3.1)'
         required: false
         default: ''
+        type: string
+      strict:
+        description: '번역 무결성 strict 검증 강제 (새 공식 릴리즈 수동 빌드 시 기본 false)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: false
     steps:
       - name: Checkout My Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Validate ko.json
-        run: jq empty custom-i18n/ko.json
+      - name: Resolve Target Version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          OWNER_RAW: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          OWNER="${OWNER_RAW,,}"
+          BASE_TAG="$(tr -d '[:space:]' < custom-i18n/UPSTREAM_TAG 2>/dev/null || true)"
+          LATEST="$(gh api repos/getarcaneapp/arcane/releases/latest --jq '.tag_name')"
+
+          if [ -z "$LATEST" ] || [ "$LATEST" = "null" ]; then
+            echo "::error::업스트림 최신 공식 릴리즈 태그를 조회하지 못했습니다."
+            exit 1
+          fi
+
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BASE_TAG" ]; then
+            TAG="$BASE_TAG"
+          else
+            TAG="$LATEST"
+          fi
+
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::허용되지 않는 태그 형식입니다: $TAG"
+            exit 1
+          fi
+
+          if ! git ls-remote --exit-code --tags https://github.com/getarcaneapp/arcane.git "refs/tags/$TAG" >/dev/null; then
+            echo "::error::업스트림 저장소에 존재하지 않는 태그입니다: $TAG"
+            exit 1
+          fi
+
+          IS_LATEST="false"
+          if [ "$TAG" = "$LATEST" ]; then
+            IS_LATEST="true"
+          fi
+
+          {
+            echo "owner=$OWNER"
+            echo "tag=$TAG"
+            echo "version=${TAG#v}"
+            echo "short_sha=${COMMIT_SHA:0:7}"
+            echo "base_tag=$BASE_TAG"
+            echo "latest_tag=$LATEST"
+            echo "is_latest=$IS_LATEST"
+            echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Target tag: $TAG (base: ${BASE_TAG:-none}, latest: $LATEST, is_latest: $IS_LATEST)"
+
+      - name: Clone Upstream
+        id: clone
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git clone --branch "$TAG" --depth 1 https://github.com/getarcaneapp/arcane.git upstream
+          REV="$(git -C upstream rev-parse HEAD)"
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: Validate & Inject Korean Translation
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_STRICT: ${{ inputs.strict }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ] || [ "$FORCE_STRICT" = "true" ] || [ "$TAG" = "$BASE_TAG" ]; then
+            MODE="strict"
+          else
+            MODE="lenient"
+            echo "::warning::번역 기준 태그(${BASE_TAG:-미지정})와 빌드 대상($TAG)이 다릅니다. lenient 모드로 누락 키를 보충해 빌드합니다."
+          fi
+
+          python3 -I scripts/validate_i18n.py \
+            --en upstream/frontend/messages/en.json \
+            --ko custom-i18n/ko.json \
+            --upstream-ko upstream/frontend/messages/ko.json \
+            --out "$RUNNER_TEMP/ko.merged.json" \
+            --mode "$MODE"
+
+          cp "$RUNNER_TEMP/ko.merged.json" upstream/frontend/messages/ko.json
+          echo "번역 파일 검증 및 적용 완료 ($MODE): upstream/frontend/messages/ko.json"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve Target Version
-        id: meta
-        run: |
-          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          echo "owner=$OWNER" >> $GITHUB_OUTPUT
-
-          INPUT_TAG="${{ github.event.inputs.tag }}"
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG=$(curl -fsSL https://api.github.com/repos/getarcaneapp/arcane/releases/latest | jq -r .tag_name)
-          fi
-
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
-          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_OUTPUT
-
-      - name: Clone Upstream & Inject Korean Translation
-        id: clone
-        run: |
-          git clone --branch "${{ steps.meta.outputs.tag }}" --depth 1 https://github.com/getarcaneapp/arcane.git upstream
-          REV=$(git -C upstream rev-parse HEAD)
-          echo "revision=$REV" >> $GITHUB_OUTPUT
-          cp custom-i18n/ko.json upstream/frontend/messages/ko.json
-          echo "번역 파일 적용 완료: upstream/frontend/messages/ko.json"
-
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
+
+      - name: Docker Metadata
+        id: dmeta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ steps.meta.outputs.owner }}/arcane-manager
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ steps.meta.outputs.tag }}
+            type=raw,value=${{ steps.meta.outputs.tag }}-ko.${{ steps.meta.outputs.short_sha }}
+            type=raw,value=latest,enable=${{ steps.meta.outputs.is_latest == 'true' }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Unofficial Korean localization build of Arcane (source cloned directly from getarcaneapp/arcane)
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.clone.outputs.revision }}
 
       - name: Build and Push Multi-Arch Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./upstream
           file: ./upstream/docker/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=Unofficial Korean localization build of Arcane (source cloned directly from getarcaneapp/arcane)
+          tags: ${{ steps.dmeta.outputs.tags }}
+          labels: ${{ steps.dmeta.outputs.labels }}
+          cache-from: type=gha,scope=arcane-ko
+          cache-to: type=gha,scope=arcane-ko,mode=max
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ steps.clone.outputs.revision }}
-            BUILD_TIME=${{ steps.build_time }}
-          tags: |
-            ghcr.io/${{ steps.meta.outputs.owner }}/arcane-manager:latest
-            ghcr.io/${{ steps.meta.outputs.owner }}/arcane-manager:${{ steps.meta.outputs.tag }}
+            BUILD_TIME=${{ steps.meta.outputs.build_time }}
