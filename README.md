@@ -37,3 +37,9 @@ docker pull ghcr.io/heeyoung224/arcane-manager:latest
 
 - `custom-i18n/ko.json`, `custom-i18n/UPSTREAM_TAG`, `scripts/validate_i18n.py`, `.github/workflows/build-ko.yml` 변경 후 `main` 브랜치에 푸시하면 자동 빌드됩니다.
 - 공식 Arcane 새 릴리즈가 출시되었을 때는 GitHub 저장소 **Actions** → **Build Arcane Korean Image** → **Run workflow**를 수동 실행하면 최신 태그로 바로 빌드할 수 있습니다.
+
+## 라이선스 및 저작권 (License & Attribution)
+
+- 본 저장소가 빌드·재배포하는 컨테이너 이미지의 원본 소프트웨어는 [Arcane (`getarcaneapp/arcane`)](https://github.com/getarcaneapp/arcane)이며, **BSD 3-Clause License** (`Copyright (c) 2025, Kyle Mendell`) 하에 배포됩니다.
+- 원작자의 라이선스 전문과 저작권 고지는 [UPSTREAM_LICENSE](UPSTREAM_LICENSE) 파일에서 확인할 수 있습니다.
+- 이 저장소는 원본 소스 코드를 호스팅하지 않고 한국어 번역 파일(`custom-i18n/ko.json`)과 빌드 워크플로우만 보관하며, 원작자 및 공식 프로젝트의 보증·후원과 무관합니다.
